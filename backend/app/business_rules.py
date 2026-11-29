@@ -8,6 +8,8 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from typing import Any
 
+from app.services.closure_receipt import closure_receipts
+from app.services.rectification_facts import rectification_facts
 from app.store import store
 
 
@@ -325,42 +327,18 @@ def accident_to_hazard(accident_id: int) -> dict[str, Any]:
 
 
 def check_closure_prerequisites() -> dict[str, Any]:
-    """闭坑审查前置条件检查。"""
-    # 1) 所有隐患整改必须已完成
-    open_hazards = [
-        row for row in store.rows("hazard_rectify")
-        if row.get("status") in ("草稿", "待确认")
-    ]
+    """闭坑审查前置条件检查。
 
-    # 2) 检查是否有未处理事故
-    open_accidents = [
-        row for row in store.rows("accident_log")
-        if row.get("status") not in ("已确认", "已撤回")
-    ]
-
-    # 3) 环评记录是否全部达标
-    env_records = store.rows("env_impact")
-    env_failures = [
-        row for row in env_records
-        if str(row.get("达标状况", "")) != "达标"
-    ]
-
-    can_close = len(open_hazards) == 0 and len(open_accidents) == 0 and len(env_failures) == 0
-
-    blockers: list[str] = []
-    if open_hazards:
-        blockers.append(f"有 {len(open_hazards)} 条隐患未整改完成")
-    if open_accidents:
-        blockers.append(f"有 {len(open_accidents)} 条事故未结案")
-    if env_failures:
-        blockers.append(f"有 {len(env_failures)} 条环评不达标")
-
+    核验条件与原因生成收拢到闭坑回执服务；本函数仅保留原响应字段，
+    闭坑审查、隐患整改对整改事实的读取走同一入口。
+    """
+    conditions = closure_receipts.evaluate_conditions()
     return {
-        "can_close": can_close,
-        "blockers": blockers,
-        "open_hazards": len(open_hazards),
-        "open_accidents": len(open_accidents),
-        "env_failures": len(env_failures),
+        "can_close": conditions["can_close"],
+        "blockers": conditions["blockers"],
+        "open_hazards": conditions["open_hazards"],
+        "open_accidents": conditions["open_accidents"],
+        "env_failures": conditions["env_failures"],
     }
 
 
@@ -481,12 +459,13 @@ def check_license_expiry() -> list[dict[str, Any]]:
 
 
 def check_rectify_overdue() -> list[dict[str, Any]]:
-    """检查逾期的隐患整改项。"""
+    """检查逾期的隐患整改项。
+
+    待整改口径与闭坑核验一致，统一从整改事实服务读取（草稿、待确认）。
+    """
     overdue: list[dict[str, Any]] = []
     today = date.today()
-    for row in store.rows("hazard_rectify"):
-        if row.get("status") in ("已撤回", "已确认"):
-            continue
+    for row in rectification_facts.open_rectifications():
         deadline_str = str(row.get("整改期限", ""))
         try:
             deadline = date.fromisoformat(deadline_str)
@@ -499,19 +478,66 @@ def check_rectify_overdue() -> list[dict[str, Any]]:
 
 
 def get_rectify_overview() -> dict[str, Any]:
-    """隐患整改概览。"""
-    rows = store.rows("hazard_rectify")
-    drafted = sum(1 for r in rows if r.get("status") == "草稿")
-    confirmed = sum(1 for r in rows if r.get("status") == "待确认")
-    done = sum(1 for r in rows if r.get("status") == "已确认")
+    """隐患整改概览：待办统计改由共用整改事实读取逻辑提供，字段保持原样。"""
+    stats = rectification_facts.overview_stats()
     overdue = check_rectify_overdue()
     return {
-        "total": len(rows),
-        "drafted": drafted,
-        "in_progress": confirmed,
-        "completed": done,
+        "total": stats["total"],
+        "drafted": stats["drafted"],
+        "in_progress": stats["in_progress"],
+        "completed": stats["completed"],
         "overdue": len(overdue),
     }
+
+
+# ===========================================================================
+# 闭坑前置回执与整改派工（基于同一轮整改事实的并发流程）
+# ===========================================================================
+
+def create_closure_receipt() -> dict[str, Any]:
+    """审核员从待确认整改生成闭坑前置回执（冻结同一轮事实）。"""
+    return closure_receipts.create_receipt()
+
+
+def issue_closure_receipt(receipt_id: int) -> dict[str, Any]:
+    """现场发出闭坑前置回执给撤离班。"""
+    return closure_receipts.issue_receipt(receipt_id)
+
+
+def verify_closure_with_receipt(receipt_id: int) -> dict[str, Any]:
+    """闭坑审核按原闭坑前置回执办理核验，阻断结论回写隐患待整改清单。"""
+    return closure_receipts.verify_closure(receipt_id)
+
+
+def get_closure_receipt(receipt_id: int) -> dict[str, Any]:
+    """值班员核对回执：实际派工负责人、阻断原因与重新提交关闭时机。"""
+    return closure_receipts.receipt_detail(receipt_id)
+
+
+def dispatch_rectification(
+    hazard_id: int, assignee: str, *, receipt_id: int | None = None
+) -> dict[str, Any]:
+    """下达整改派工；同一未完成项只派给一位整改负责人。"""
+    return rectification_facts.dispatch(hazard_id, assignee, receipt_id=receipt_id)
+
+
+def take_over_rectification(hazard_id: int, operator: str) -> dict[str, Any]:
+    """值班员从实际阻断项办理接手。"""
+    return rectification_facts.takeover(hazard_id, operator)
+
+
+def list_rectification_dispatches(hazard_id: int | None = None) -> dict[str, Any]:
+    """回查已真实派出的整改负责人与既有阻断理由。"""
+    dispatches = rectification_facts.list_dispatches(hazard_id)
+    items: list[dict[str, Any]] = []
+    for record in dispatches:
+        hazard = store.find("hazard_rectify", int(record.get("hazard_id", 0)))
+        items.append({
+            **record,
+            "hazard_status": hazard.get("status") if hazard else None,
+            "closure_block": (hazard or {}).get("closure_block"),
+        })
+    return {"count": len(items), "dispatches": items}
 
 
 # ===========================================================================

@@ -29,3 +29,7 @@ class EntryPayload(BaseModel):
 class ActionPayload(BaseModel):
     action: str
     remark: str | None = None
+    # 跨模块整改动作的附加参数
+    assignee: str | None = None
+    operator: str | None = None
+    receipt_id: int | None = None

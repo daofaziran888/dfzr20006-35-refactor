@@ -4,7 +4,6 @@ from __future__ import annotations
 from fastapi import APIRouter, Query
 
 from app import business_rules as br
-from app.schemas import ActionResult
 from app.store import store
 
 router = APIRouter(prefix="/api/cross", tags=["跨模块流程"])
@@ -99,6 +98,45 @@ def accident_to_hazard(accident_id: int) -> dict:
 def closure_prerequisites() -> dict:
     """闭坑审查前置条件检查。"""
     return br.check_closure_prerequisites()
+
+
+# ---- 闭坑前置回执：生成 → 派工交错 → 发出 → 核验回写 → 接手/重新提交 ----
+
+@router.post("/closure-receipts")
+def create_closure_receipt() -> dict:
+    """审核员从待确认整改生成闭坑前置回执（冻结同一轮事实）。"""
+    return br.create_closure_receipt()
+
+
+@router.get("/closure-receipts")
+def list_closure_receipts() -> dict:
+    """回查全部闭坑前置回执。"""
+    from app.services.closure_receipt import closure_receipts
+    return {"count": len(closure_receipts.list_receipts()), "receipts": closure_receipts.list_receipts()}
+
+
+@router.get("/closure-receipts/{receipt_id}")
+def get_closure_receipt(receipt_id: int) -> dict:
+    """值班员核对回执：实际派给谁、阻断原因、何时可重新提交关闭。"""
+    return br.get_closure_receipt(receipt_id)
+
+
+@router.post("/closure-receipts/{receipt_id}/issue")
+def issue_closure_receipt(receipt_id: int) -> dict:
+    """现场发出闭坑前置回执给撤离班。"""
+    return br.issue_closure_receipt(receipt_id)
+
+
+@router.post("/closure-receipts/{receipt_id}/verify")
+def verify_closure(receipt_id: int) -> dict:
+    """闭坑审核按原闭坑前置回执办理核验，阻断结论回写隐患待整改清单。"""
+    return br.verify_closure_with_receipt(receipt_id)
+
+
+@router.get("/rectification-dispatches")
+def list_rectification_dispatches(hazard_id: int | None = Query(default=None)) -> dict:
+    """回查已真实派出的整改负责人与既有阻断理由。"""
+    return br.list_rectification_dispatches(hazard_id)
 
 
 # ---- Flow 9: 环境影响 → 闭坑审查 ----

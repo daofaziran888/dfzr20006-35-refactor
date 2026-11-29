@@ -93,6 +93,23 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
 
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
+    # 跨模块整改动作（派工整改、值班接手）优先按业务规则分派，
+    # 复用统一 actions 入口，避免动态路由抢先匹配。
+    action = payload.action.strip()
+    if module == "hazard_rectify" and action == "派工整改":
+        from app import business_rules as br
+        result = br.dispatch_rectification(
+            entry_id, payload.assignee or "", receipt_id=payload.receipt_id)
+        return ActionResult(
+            ok=bool(result.get("ok")), message=result.get("message", ""),
+            entry=result.get("dispatch") or result)
+    if module == "hazard_rectify" and action == "值班接手":
+        from app import business_rules as br
+        result = br.take_over_rectification(entry_id, payload.operator or "")
+        return ActionResult(
+            ok=bool(result.get("ok")), message=result.get("message", ""),
+            entry=result.get("dispatch") or result)
+
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
+    entry, message = service.run_action(entry_id, action)
     return ActionResult(ok=entry is not None, message=message, entry=entry)
